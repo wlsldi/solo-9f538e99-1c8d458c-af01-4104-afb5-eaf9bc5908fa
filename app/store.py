@@ -9,8 +9,24 @@ Invariants
 * Every explicit write or invalidate marks the tile as ``touched``.  The
   marker is never cleared by prewarm, so a later miss cannot resurrect the
   snapshot's old path.  A newer explicit write simply supplies a new value.
-* The journal lives in Redis alongside the tile data, so a retry after a
+* The run journal lives in Redis alongside the tile data, so a retry after a
   process restart or a lost HTTP reply keeps the earlier outcomes.
+
+Byte quota
+----------
+* The operator sets a UTF-8 byte cap for prewarm-owned paths on the panel.
+* Quota usage is always recomputed from Redis itself: tile keys that still
+  exist (not expired/evicted) whose metadata ``last_action`` is
+  ``prewarm`` contribute the UTF-8 byte length of their stored path value.
+  Rounds from earlier runs count too.
+* The cap is enforced inside the same atomic prewarm script, against the
+  occupancy at the moment each tile is written.  A tile that does not fit is
+  recorded as ``quota_exceeded`` and the loop continues with later tiles.
+* Manual writes/invalidates change ``last_action`` (and replace/remove the
+  value); natural expiry makes the key disappear.  All three immediately
+  remove the path from the computed quota.  Quota enforcement never deletes
+  or rewrites existing cache entries: when current usage is already above
+  the cap, existing entries are kept and only new prewarm writes are gated.
 """
 
 from __future__ import annotations
@@ -18,18 +34,25 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 import redis
 
 from .snapshot import SnapshotTile
 
+
+def utf8_byte_len(text: str) -> int:
+    """Byte length of ``text`` encoded as UTF-8 (the quota unit)."""
+    return len(text.encode("utf-8"))
+
+
 RESULT_LABELS = {
     "recovered": "已恢复",
     "already_present": "已存在，跳过",
     "touched_after_snapshot": "快照后已更新/失效，跳过",
     "expired": "已过期，跳过",
+    "quota_exceeded": "额度不足，跳过",
     "error": "写入失败",
 }
 
@@ -38,6 +61,7 @@ RESULT_CLASSES = {
     "already_present": "muted",
     "touched_after_snapshot": "warn",
     "expired": "muted",
+    "quota_exceeded": "warn",
     "error": "danger",
 }
 
@@ -64,15 +88,23 @@ RUN_STATUS_CLASSES = {
 RUN_KEY_PREFIX = "prewarm:run:"
 RUN_INDEX_KEY = "prewarm:runs"
 RUN_LOCK_KEY = "prewarm:lock"
+QUOTA_CONFIG_KEY = "prewarm:quota:config"
+QUOTA_LIMIT_FIELD = "byte_limit"
 RUN_LOCK_TTL_SECONDS = 20
 RUN_STALE_AFTER_SECONDS = 15
 RUN_HISTORY_LIMIT = 100
 RUN_RETENTION_SECONDS = 30 * 24 * 3600
 
+# The quota scan is a SCAN over the tile key namespace with a COUNT hint;
+# the script is atomic so usage, the cap decision and the write cannot race
+# a concurrent page write/invalidate or another prewarm.
+QUOTA_SCAN_COUNT = 500
+
 PREWARM_LUA = """
 -- KEYS[1] tile key, KEYS[2] metadata key
 -- ARGV[1] source path, ARGV[2] original expiry epoch, ARGV[3] now epoch,
--- ARGV[4] snapshot id
+-- ARGV[4] snapshot id, ARGV[5] byte limit (-1 = unlimited),
+-- ARGV[6] tile key prefix, ARGV[7] metadata key prefix
 local current = redis.call('GET', KEYS[1])
 if redis.call('HEXISTS', KEYS[2], 'touched') == 1 then
   return {'touched_after_snapshot', current or ''}
@@ -83,6 +115,50 @@ end
 if tonumber(ARGV[2]) <= tonumber(ARGV[3]) then
   return {'expired', ''}
 end
+
+local need = #ARGV[1]
+local limit = tonumber(ARGV[5])
+if limit ~= nil and limit >= 0 then
+  -- Live occupancy: valid (string) tile keys whose metadata says the last
+  -- writer was prewarm contribute the UTF-8 byte length of their value.
+  -- Expired/evicted keys are absent from GET; manual writes/invalidates
+  -- have changed last_action (or removed the key), so they drop out here.
+  local used = 0
+  local cursor = '0'
+  repeat
+    local scan_reply = redis.call('SCAN', cursor, 'MATCH', ARGV[6] .. '*',
+                                  'COUNT', 500)
+    cursor = scan_reply[1]
+    local scanned = scan_reply[2]
+    for i = 1, #scanned do
+      local tile_key = scanned[i]
+      if redis.call('TYPE', tile_key).ok == 'string' then
+        local value = redis.call('GET', tile_key)
+        if value ~= false then
+          local tile_id = string.sub(tile_key, #ARGV[6] + 1)
+          if redis.call('HGET', ARGV[7] .. tile_id, 'last_action') == 'prewarm' then
+            used = used + #value
+          end
+        end
+      end
+    end
+  until cursor == '0'
+
+  if used + need > limit then
+    return {'quota_exceeded', '', tostring(used), tostring(need), tostring(limit)}
+  end
+
+  redis.call('SET', KEYS[1], ARGV[1])
+  redis.call('EXPIREAT', KEYS[1], ARGV[2])
+  redis.call('HSET', KEYS[2],
+    'prewarmed', '1',
+    'last_action', 'prewarm',
+    'last_action_at', ARGV[3],
+    'expires_at', ARGV[2],
+    'snapshot_id', ARGV[4])
+  return {'recovered', '', tostring(used + need), tostring(need)}
+end
+
 redis.call('SET', KEYS[1], ARGV[1])
 redis.call('EXPIREAT', KEYS[1], ARGV[2])
 redis.call('HSET', KEYS[2],
@@ -91,7 +167,7 @@ redis.call('HSET', KEYS[2],
   'last_action_at', ARGV[3],
   'expires_at', ARGV[2],
   'snapshot_id', ARGV[4])
-return {'recovered', ''}
+return {'recovered', '', '', tostring(need)}
 """
 
 WRITE_LUA = """
@@ -224,6 +300,19 @@ class PrewarmOutcome:
     status: str
     detail: str
     existing_path: str | None = None
+    path_bytes: int = 0
+    quota_used: int | None = None
+    quota_needed: int = 0
+    quota_limit: int | None = None
+
+
+@dataclass
+class QuotaUsage:
+    """Live prewarm-path byte occupancy computed from Redis state."""
+
+    used_bytes: int
+    entry_count: int
+    entries: tuple[tuple[str, str, int], ...] = field(default_factory=tuple)
 
 
 # ---------------------------------------------------------------------------
@@ -258,14 +347,56 @@ class TileStore:
         return f"{self.meta_key_prefix}{tile_id}"
 
     # -- cache operations ---------------------------------------------------
-    def prewarm_tile(self, tile: SnapshotTile, now: int) -> PrewarmOutcome:
+    def prewarm_tile(
+        self, tile: SnapshotTile, now: int, byte_limit: int | None = None
+    ) -> PrewarmOutcome:
+        limit_arg = "-1" if byte_limit is None else str(int(byte_limit))
         raw = self._prewarm_script(
             keys=[self.tile_key(tile.tile_id), self.meta_key(tile.tile_id)],
-            args=[tile.source_path, tile.original_expiry, now, self.snapshot_id],
+            args=[
+                tile.source_path,
+                tile.original_expiry,
+                now,
+                self.snapshot_id,
+                limit_arg,
+                self.tile_key_prefix,
+                self.meta_key_prefix,
+            ],
         )
         status = _text(raw[0]) if raw else "error"
         existing = _text(raw[1]) if raw and len(raw) > 1 else None
-        return _outcome_for(status, tile, existing or None)
+        path_bytes = utf8_byte_len(tile.source_path)
+
+        if status == "quota_exceeded":
+            used = _int(raw[2]) if raw and len(raw) > 2 else 0
+            needed = _int(raw[3], path_bytes) if raw and len(raw) > 3 else path_bytes
+            limit = _int(raw[4], int(byte_limit or 0)) if raw and len(raw) > 4 else int(
+                byte_limit or 0
+            )
+            detail = (
+                f"预热路径字节额度不足：Redis 中仍有效且最后由预热写入的路径合计 "
+                f"{used} 字节，本块路径 UTF-8 为 {needed} 字节，本次上限 {limit} 字节；"
+                f"本块不写入，记为额度不足并继续处理后续瓦片（现有缓存原样保留）"
+            )
+            return PrewarmOutcome(
+                status,
+                detail,
+                None,
+                path_bytes=needed or path_bytes,
+                quota_used=used,
+                quota_needed=needed or path_bytes,
+                quota_limit=limit,
+            )
+
+        outcome = _outcome_for(status, tile, existing or None)
+        outcome.path_bytes = path_bytes
+        outcome.quota_needed = path_bytes
+        if status == "recovered" and byte_limit is not None and raw and len(raw) > 3:
+            # Quota-aware script returns (recovered, '', used_after, need).
+            if raw[2] not in (None, ""):
+                outcome.quota_used = _int(raw[2])
+            outcome.quota_limit = int(byte_limit)
+        return outcome
 
     def write_tile(self, tile_id: str, path: str, ttl_seconds: int, now: int) -> None:
         self._write_script(
@@ -329,6 +460,57 @@ class TileStore:
             prewarmed=_int(meta.get("prewarmed")) == 1,
             snapshot_id=_text(meta.get("snapshot_id")),
         )
+
+    # -- byte quota ----------------------------------------------------------
+    def get_quota_config(self) -> dict:
+        """Return ``{"byte_limit": int | None, "updated_at": int | None}``.
+
+        ``None`` limit means unlimited.  The setting is kept in Redis so the
+        panel, the background run and a retry in another web process share it.
+        """
+        meta = self.client.hgetall(QUOTA_CONFIG_KEY)
+        raw_limit = meta.get(QUOTA_LIMIT_FIELD) if meta else None
+        if raw_limit is None or str(raw_limit).strip() == "":
+            limit: int | None = None
+        else:
+            parsed = _int(raw_limit, -1)
+            limit = parsed if parsed >= 0 else None
+        updated_at = _int(meta.get("updated_at")) if meta else 0
+        return {"byte_limit": limit, "updated_at": updated_at or None}
+
+    def set_quota_limit(self, byte_limit: int | None, now: int) -> dict:
+        mapping = {"updated_at": str(now)}
+        mapping[QUOTA_LIMIT_FIELD] = "" if byte_limit is None else str(int(byte_limit))
+        self.client.hset(QUOTA_CONFIG_KEY, mapping=mapping)
+        return self.get_quota_config()
+
+    def quota_usage(self) -> QuotaUsage:
+        """Sum UTF-8 bytes of valid prewarm-last-written path values.
+
+        A tile counts only when its string key still exists (Redis GET applies
+        lazy expiry, so naturally expired entries drop out) and its metadata
+        ``last_action`` is ``prewarm``.  Manual writes switch the marker to
+        ``write`` (and replace the value); invalidation switches it to
+        ``invalidate`` and removes the key.  Earlier prewarm rounds are
+        included because the decision is derived from live Redis state.
+        """
+        used = 0
+        count = 0
+        entries: list[tuple[str, str, int]] = []
+        prefix = self.tile_key_prefix
+        for tile_key in self.client.scan_iter(match=f"{prefix}*", count=QUOTA_SCAN_COUNT):
+            value = self.client.get(tile_key)
+            if value is None:
+                continue
+            tile_id = tile_key[len(prefix) :] if tile_key.startswith(prefix) else tile_key
+            last_action = self.client.hget(self.meta_key(tile_id), "last_action")
+            if _text(last_action) != "prewarm":
+                continue
+            size = utf8_byte_len(value)
+            used += size
+            count += 1
+            entries.append((tile_id, value, size))
+        return QuotaUsage(used_bytes=used, entry_count=count, entries=tuple(entries))
 
     # -- run lock ------------------------------------------------------------
     def acquire_run_lock(self, holder: str, ttl: int = RUN_LOCK_TTL_SECONDS) -> bool:
@@ -430,6 +612,7 @@ class TileStore:
         total: int,
         now: int,
         run_id: str | None = None,
+        byte_limit: int | None = None,
     ) -> dict:
         run_id = run_id or self.new_run_id(now)
         meta_key = f"{RUN_KEY_PREFIX}{run_id}"
@@ -450,7 +633,9 @@ class TileStore:
                 "present": 0,
                 "touched": 0,
                 "expired": 0,
+                "quota": 0,
                 "errors": 0,
+                "byte_limit": "" if byte_limit is None else str(int(byte_limit)),
             },
         )
         pipe.expire(meta_key, RUN_RETENTION_SECONDS + 3600)
@@ -490,6 +675,7 @@ class TileStore:
             "present": counts["present"],
             "touched": counts["touched"],
             "expired": counts["expired"],
+            "quota": counts.get("quota", 0),
             "errors": counts["errors"],
         }
         self.client.hset(meta_key, mapping=mapping)
@@ -583,6 +769,10 @@ class TileStore:
 
     @staticmethod
     def _run_from_meta(meta: dict, items: list[dict], now: int) -> dict:
+        raw_limit = _text(meta.get("byte_limit"))
+        byte_limit = _int(raw_limit, -1) if raw_limit else None
+        if byte_limit is not None and byte_limit < 0:
+            byte_limit = None
         run = {
             "run_id": _text(meta.get("run_id")) or "",
             "snapshot_id": _text(meta.get("snapshot_id")) or "",
@@ -599,7 +789,9 @@ class TileStore:
             "present": _int(meta.get("present")),
             "touched": _int(meta.get("touched")),
             "expired": _int(meta.get("expired")),
+            "quota": _int(meta.get("quota")),
             "errors": _int(meta.get("errors")),
+            "byte_limit": byte_limit,
             "items": items,
         }
         run["status_label"] = RUN_STATUS_LABELS.get(run["status"], run["status"])

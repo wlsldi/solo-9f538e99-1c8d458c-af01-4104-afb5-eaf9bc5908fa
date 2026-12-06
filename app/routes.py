@@ -7,6 +7,7 @@ Pages
 
 Actions
   POST /prewarm             start a background warm-up (single-flight)
+  POST /quota/limit         save the UTF-8 byte cap for prewarm paths
   POST /tiles/<id>/write    write a new path with a fresh TTL
   POST /tiles/<id>/invalidate
 """
@@ -34,6 +35,7 @@ bp = Blueprint("panel", __name__)
 
 _TILE_ID_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+_BYTE_LIMIT_RE = re.compile(r"^\d+$")
 
 
 def _store():
@@ -46,6 +48,33 @@ def _snapshot():
 
 def _now() -> int:
     return int(datetime.now(UTC).timestamp())
+
+
+def _parse_byte_limit(raw: str) -> int | None:
+    """Validate the panel byte cap; blank means unlimited (``None``)."""
+    value = (raw or "").strip()
+    if not value:
+        return None
+    if not _BYTE_LIMIT_RE.fullmatch(value):
+        raise ValueError("字节上限必须是非负整数（单位：UTF-8 字节）")
+    limit = int(value)
+    max_limit = current_app.config["MAX_QUOTA_BYTES"]
+    if limit > max_limit:
+        raise ValueError(f"字节上限过大，最大允许 {max_limit} 字节")
+    return limit
+
+
+# The panel's canonical field is ``byte_limit``; accept a few descriptive
+# aliases so alternate clients/scripts can drive the same control.
+_BYTE_LIMIT_FIELDS = ("byte_limit", "quota_bytes", "max_bytes", "byte_cap")
+
+
+def _form_byte_limit() -> str:
+    for field in _BYTE_LIMIT_FIELDS:
+        value = request.form.get(field, "")
+        if value.strip():
+            return value
+    return ""
 
 
 def _find_snapshot_tile(tile_id: str):
@@ -70,11 +99,20 @@ def index():
         states = store.inspect_tiles([t.tile_id for t in snapshot.tiles], now)
         runs = store.list_runs(limit=5, now=now)
         lock_holder = store.live_lock_holder(now)
+        quota_config = store.get_quota_config()
+        usage = store.quota_usage()
+        quota = {
+            "byte_limit": quota_config["byte_limit"],
+            "updated_at": quota_config["updated_at"],
+            "used_bytes": usage.used_bytes,
+            "entry_count": usage.entry_count,
+        }
         redis_error = None
     except redis_lib.RedisError as exc:
         states = {}
         runs = []
         lock_holder = None
+        quota = None
         redis_error = f"Redis 不可用: {exc.__class__.__name__}: {exc}"
 
     rows = [
@@ -99,17 +137,59 @@ def index():
         latest_run=runs[0] if runs else None,
         lock_holder=lock_holder,
         summary=summary,
+        quota=quota,
         redis_error=redis_error,
         default_ttl=current_app.config["DEFAULT_WRITE_TTL_SECONDS"],
+        max_quota_bytes=current_app.config["MAX_QUOTA_BYTES"],
     )
+
+
+@bp.post("/quota/limit")
+def set_quota_limit():
+    """Persist the operator's prewarm-path UTF-8 byte cap."""
+    store = _store()
+    try:
+        limit = _parse_byte_limit(_form_byte_limit())
+        store.set_quota_limit(limit, _now())
+        usage = store.quota_usage()
+    except ValueError as exc:
+        flash(f"字节上限保存失败：{exc}", "danger")
+        return redirect(url_for("panel.index") + "#quota")
+    except redis_lib.RedisError as exc:
+        flash(f"字节上限保存失败，Redis 不可用: {exc}", "danger")
+        return redirect(url_for("panel.index") + "#quota")
+    if limit is None:
+        flash("已清除预热路径字节上限：后续预热不再做额度限制", "ok")
+    else:
+        flash(
+            f"已保存预热路径字节上限 {limit:,} 字节；"
+            f"当前仍有效且最后由预热写入的路径占用 {usage.used_bytes:,} 字节"
+            f"（{usage.entry_count} 条，含前几轮留存）",
+            "ok",
+        )
+    return redirect(url_for("panel.index") + "#quota")
 
 
 @bp.post("/prewarm")
 def start_prewarm():
     store = _store()
     snapshot = _snapshot()
+    raw_limit = _form_byte_limit()
     try:
-        run_id, _thread = start_background_prewarm(store, snapshot)
+        if raw_limit.strip():
+            # Filling the cap in the prewarm form applies to this run and is
+            # remembered as the panel's current setting.
+            byte_limit = _parse_byte_limit(raw_limit)
+            store.set_quota_limit(byte_limit, _now())
+        else:
+            # No cap in the form: fall back to the saved panel setting.
+            byte_limit = store.get_quota_config()["byte_limit"]
+        run_id, _thread = start_background_prewarm(
+            store, snapshot, byte_limit=byte_limit
+        )
+    except ValueError as exc:
+        flash(f"预热未启动：字节上限无效（{exc}）", "danger")
+        return redirect(url_for("panel.index") + "#quota")
     except RunAlreadyActive as exc:
         hint = store.takeover_hint(_now())
         if hint is not None:
@@ -124,7 +204,14 @@ def start_prewarm():
     except redis_lib.RedisError as exc:
         flash(f"启动预热失败，Redis 不可用: {exc}", "danger")
         return redirect(url_for("panel.index"))
-    flash(f"预热任务已启动: {run_id}", "ok")
+    if byte_limit is None:
+        flash(f"预热任务已启动: {run_id}（未设字节上限，不限额度）", "ok")
+    else:
+        flash(
+            f"预热任务已启动: {run_id}（字节上限 {byte_limit:,} 字节，"
+            f"按每块写入当时的占用判定）",
+            "ok",
+        )
     return redirect(url_for("panel.run_detail", run_id=run_id))
 
 

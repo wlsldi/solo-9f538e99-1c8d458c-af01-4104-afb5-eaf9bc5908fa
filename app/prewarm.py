@@ -47,14 +47,18 @@ def _error_item(tile: SnapshotTile, now: int, exc: Exception) -> dict:
     }
 
 
-def prewarm_one(store: TileStore, tile: SnapshotTile, now: int) -> dict:
+def prewarm_one(
+    store: TileStore, tile: SnapshotTile, now: int, byte_limit: int | None = None
+) -> dict:
     """Decide and execute one tile.
 
-    The decision (present / touched / expired / write) happens atomically in
-    the store's Lua script, so a concurrent page write or invalidate can
-    never be overwritten by a stale snapshot value.
+    The decision (present / touched / expired / quota / write) happens
+    atomically in the store's Lua script, so a concurrent page write or
+    invalidate can never be overwritten by a stale snapshot value.  When a
+    byte cap is configured the same script measures the live prewarm-owned
+    occupancy at write time and refuses only this tile if it would not fit.
     """
-    outcome = store.prewarm_tile(tile, now)
+    outcome = store.prewarm_tile(tile, now, byte_limit=byte_limit)
     return {
         "tile_id": tile.tile_id,
         "source_path": tile.source_path,
@@ -65,6 +69,11 @@ def prewarm_one(store: TileStore, tile: SnapshotTile, now: int) -> dict:
         "status_class": RESULT_CLASSES.get(outcome.status, "muted"),
         "detail": outcome.detail,
         "existing_path": outcome.existing_path,
+        "path_bytes": outcome.path_bytes
+        or len(tile.source_path.encode("utf-8")),
+        "quota_used": outcome.quota_used,
+        "quota_needed": outcome.quota_needed or outcome.path_bytes,
+        "quota_limit": outcome.quota_limit if outcome.quota_limit is not None else byte_limit,
         "at": now,
         "at_iso": _iso(now),
     }
@@ -78,6 +87,7 @@ def _new_counts() -> dict:
         "present": 0,
         "touched": 0,
         "expired": 0,
+        "quota": 0,
         "errors": 0,
     }
 
@@ -94,6 +104,9 @@ def _tally(counts: dict, status: str) -> None:
         counts["skipped"] += 1
     elif status == "expired":
         counts["expired"] += 1
+        counts["skipped"] += 1
+    elif status == "quota_exceeded":
+        counts["quota"] += 1
         counts["skipped"] += 1
     else:
         counts["errors"] += 1
@@ -120,6 +133,7 @@ def execute_run(
     clock=None,
     sleep_seconds: float = 0.0,
     lock_holder: str | None = None,
+    byte_limit: int | None = None,
 ) -> str:
     """Execute an already-created run; returns the run id.
 
@@ -127,7 +141,10 @@ def execute_run(
     interrupted run (process death, lost HTTP reply) still shows per-item
     outcomes.  Re-running with the same snapshot is safe: items already
     restored report ``already_present``; explicitly touched items are still
-    refused.
+    refused.  When ``byte_limit`` is set, each tile is judged against the
+    live quota occupancy at its own write moment; a quota miss is recorded
+    and the loop keeps going, so quota freed mid-run (manual
+    rewrite/invalidate or natural expiry) lets later tiles fill in.
     """
     counts = _new_counts()
     try:
@@ -148,7 +165,7 @@ def execute_run(
                         store.abandon_run(run_id, at, f"superseded by {current}")
                         return run_id
             try:
-                item = prewarm_one(store, tile, at)
+                item = prewarm_one(store, tile, at, byte_limit=byte_limit)
             except Exception as exc:  # noqa: BLE001 - per-item failure is data
                 item = _error_item(tile, at, exc)
             item["seq"] = seq
@@ -176,6 +193,7 @@ def run_prewarm(
     *,
     clock=None,
     sleep_seconds: float = 0.0,
+    byte_limit: int | None = None,
 ) -> str:
     """Synchronous single pass used by CLI/tests; returns the run id."""
     start = now_epoch(clock)
@@ -188,6 +206,7 @@ def run_prewarm(
         total=len(snapshot.tiles),
         now=start,
         run_id=run_id,
+        byte_limit=byte_limit,
     )
     try:
         return execute_run(
@@ -197,6 +216,7 @@ def run_prewarm(
             clock=clock,
             sleep_seconds=sleep_seconds,
             lock_holder=run_id,
+            byte_limit=byte_limit,
         )
     finally:
         store.release_run_lock(run_id)
@@ -208,6 +228,7 @@ def start_background_prewarm(
     *,
     clock=None,
     sleep_seconds: float = 0.0,
+    byte_limit: int | None = None,
     on_done=None,
 ) -> tuple[str, threading.Thread]:
     """Create the run + take the lock, then execute in a daemon thread.
@@ -227,6 +248,7 @@ def start_background_prewarm(
         total=len(snapshot.tiles),
         now=start,
         run_id=run_id,
+        byte_limit=byte_limit,
     )
 
     def worker() -> None:
@@ -238,6 +260,7 @@ def start_background_prewarm(
                 clock=clock,
                 sleep_seconds=sleep_seconds,
                 lock_holder=run_id,
+                byte_limit=byte_limit,
             )
         except RunAlreadyActive:  # pragma: no cover - defensive
             store.abandon_run(run_id, now_epoch(clock), "lost lock before start")

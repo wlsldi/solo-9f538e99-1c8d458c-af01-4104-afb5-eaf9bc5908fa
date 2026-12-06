@@ -19,6 +19,7 @@
   <div class="snapshot-meta">
     <div class="meta-item"><label>状态</label><div class="v"><span class="badge {{ run.status_class }}">{{ run.status_label }}</span></div></div>
     <div class="meta-item"><label>快照编号</label><div class="v">{{ run.snapshot_id }}</div></div>
+    <div class="meta-item"><label>字节上限</label><div class="v">{% if run.byte_limit is none %}不限{% else %}{{ '{:,}'.format(run.byte_limit) }} 字节{% endif %}</div></div>
     <div class="meta-item"><label>开始 (UTC)</label><div class="v">{{ run.started_at_iso }}</div></div>
     <div class="meta-item"><label>结束 (UTC)</label><div class="v">{{ run.finished_at|utc }}</div></div>
     <div class="meta-item"><label>最近心跳</label><div class="v">{{ run.heartbeat_at|age }}</div></div>
@@ -35,6 +36,7 @@
     <span class="count-pill">已存在跳过 <strong>{{ run.present }}</strong></span>
     <span class="count-pill warn">快照后操作跳过 <strong>{{ run.touched }}</strong></span>
     <span class="count-pill">已过期跳过 <strong>{{ run.expired }}</strong></span>
+    <span class="count-pill warn">额度不足跳过 <strong>{{ run.quota }}</strong></span>
     <span class="count-pill {% if run.errors %}danger{% endif %}">失败 <strong>{{ run.errors }}</strong></span>
   </div>
 </section>
@@ -48,6 +50,7 @@
         <th style="width:48px">#</th>
         <th>瓦片编号</th>
         <th>源站路径（快照）</th>
+        <th style="width:88px">路径字节</th>
         <th>原到期时刻</th>
         <th>结果</th>
         <th>说明 / 跳过原因</th>
@@ -57,16 +60,26 @@
     <tbody>
       {% for row in rows %}
         {% set item = row.item %}
-        <tr class="result-row">
+        <tr class="result-row{% if item.status == 'quota_exceeded' %} quota-row{% endif %}">
           <td class="ttl">{{ item.seq + 1 }}</td>
           <td class="tile-id">
             <a href="{{ url_for('panel.index') }}#tile-{{ item.tile_id }}">{{ item.tile_id }}</a>
           </td>
           <td class="path">{{ item.source_path }}</td>
+          <td class="ttl">
+            {{ item.path_bytes if item.path_bytes is defined and item.path_bytes else item.source_path|utf8_bytes }}
+            <div class="small-muted">UTF-8</div>
+          </td>
           <td class="ttl">{{ item.original_expiry_iso }}</td>
           <td><span class="badge {{ item.status_class }}">{{ item.status_label }}</span></td>
-          <td class="detail {% if item.status == 'touched_after_snapshot' %}changed{% endif %}">
+          <td class="detail {% if item.status in ('touched_after_snapshot', 'quota_exceeded') %}changed{% endif %}">
             {{ item.detail }}
+            {% if item.status == 'quota_exceeded' and item.quota_used is not none %}
+              <div class="path" style="margin-top:4px">
+                判定时占用 {{ item.quota_used }} + 本块 {{ item.quota_needed or item.path_bytes }}
+                &gt; 上限 {{ item.quota_limit if item.quota_limit is not none else run.byte_limit }}
+              </div>
+            {% endif %}
             {% if item.existing_path and item.existing_path != item.source_path %}
               <div class="path" style="margin-top:4px">{{ item.existing_path }}</div>
             {% endif %}

@@ -25,18 +25,82 @@
   </div>
 
   <div class="prewarm-box">
-    <form method="post" action="{{ url_for('panel.start_prewarm') }}">
+    <form method="post" action="{{ url_for('panel.start_prewarm') }}" class="prewarm-form">
+      <label class="limit-field">
+        <span>预热路径字节上限</span>
+        <input name="byte_limit" type="number" min="0" step="1"
+               max="{{ max_quota_bytes }}" inputmode="numeric"
+               value="{{ quota.byte_limit if quota and quota.byte_limit is not none else '' }}"
+               placeholder="留空沿用已保存上限 / 不限">
+        <span class="small-muted">UTF-8 字节</span>
+      </label>
       <button class="btn primary" type="submit" {% if lock_holder %}disabled{% endif %}>
         {% if lock_holder %}预热进行中…{% else %}开始预热（或重试）{% endif %}
       </button>
     </form>
     <span class="small-muted">
-      可重复执行：已恢复的瓦片显示“已存在”；快照后更新/失效的瓦片一律跳过。
+      可重复执行：已恢复的瓦片显示“已存在”；快照后更新/失效的瓦片一律跳过；
+      放不下额度的瓦片记“额度不足”，仍继续处理后面的瓦片。
     </span>
     {% if lock_holder %}
       <a href="{{ url_for('panel.run_detail', run_id=lock_holder) }}">查看进行中的任务 →</a>
     {% endif %}
   </div>
+</section>
+
+<section class="panel" id="quota">
+  <h2>预热路径字节额度</h2>
+  <div class="quota-grid">
+    <div class="quota-stat">
+      <label>当前预热占用</label>
+      <div class="quota-value">
+        {% if quota %}{{ quota.used_bytes|bytes_human }}
+        <span class="quota-raw">{{ '{:,}'.format(quota.used_bytes) }} 字节</span>
+        {% else %}—{% endif %}
+      </div>
+      <div class="small-muted">
+        Redis 中仍有效且最后由预热写入的路径，按路径 UTF-8 字节合计；
+        共 {{ quota.entry_count if quota else 0 }} 条，前几轮留下的也算。
+      </div>
+    </div>
+    <div class="quota-stat">
+      <label>已保存上限</label>
+      <div class="quota-value">
+        {% if quota and quota.byte_limit is not none %}
+          {{ quota.byte_limit|bytes_human }}
+          <span class="quota-raw">{{ '{:,}'.format(quota.byte_limit) }} 字节</span>
+        {% else %}<span class="quota-unlimited">不限</span>{% endif %}
+      </div>
+      <div class="small-muted">
+        人工写入不占预热额度；改写、失效或自然到期的预热条目立即腾出额度。
+      </div>
+    </div>
+  </div>
+
+  {% if quota and quota.byte_limit is not none and quota.byte_limit > 0 %}
+    {% set pct = (quota.used_bytes * 100 / quota.byte_limit) | round(1, 'floor') %}
+    {% set bar_pct = [pct, 100] | min %}
+    <div class="progress quota-meter {% if quota.used_bytes > quota.byte_limit %}over{% endif %}">
+      <span style="width: {{ bar_pct }}%"></span>
+    </div>
+    <div class="small-muted" style="margin-top:6px">
+      占用 / 上限 = {{ '{:,}'.format(quota.used_bytes) }} / {{ '{:,}'.format(quota.byte_limit) }} 字节
+      （{{ pct }}%）{% if quota.used_bytes > quota.byte_limit %}；当前已高于上限：保留现有缓存，仅拦截新的预热写入{% endif %}
+    </div>
+  {% endif %}
+
+  <form method="post" action="{{ url_for('panel.set_quota_limit') }}" class="quota-form">
+    <input name="byte_limit" type="number" min="0" step="1"
+           max="{{ max_quota_bytes }}" inputmode="numeric"
+           value="{{ quota.byte_limit if quota and quota.byte_limit is not none else '' }}"
+           placeholder="填写字节上限，如 2048；留空保存为不限">
+    <button class="btn" type="submit">保存上限</button>
+    <span class="small-muted">
+      设限后再点上方“开始预热”；也可直接在预热表单里填新上限（会一并保存）。
+      每块瓦片按写入当时的占用判断，放不下即记额度不足并继续后续瓦片；
+      已有占用高于上限时不删不改原缓存，预热对人工改动和原到期时刻的保护不变。
+    </span>
+  </form>
 </section>
 
 <section class="panel">
@@ -59,7 +123,10 @@
         {% set state = row.state %}
         <tr id="tile-{{ tile.tile_id }}">
           <td class="tile-id">{{ tile.tile_id }}</td>
-          <td class="path">{{ tile.source_path }}</td>
+          <td class="path">
+            {{ tile.source_path }}
+            <div class="small-muted">{{ tile.source_path|utf8_bytes }} UTF-8 字节</div>
+          </td>
           <td class="ttl">{{ tile.original_expiry_iso }}
             {% if tile.original_expiry <= now %}<div class="small-muted">已过期</div>{% endif %}
           </td>
@@ -120,6 +187,7 @@
     <a href="{{ url_for('panel.run_detail', run_id=latest_run.run_id) }}">{{ latest_run.run_id }}</a>
     · {{ latest_run.status_label }}
     · {{ latest_run.started_at_iso }}
+    · 字节上限：{% if latest_run.byte_limit is none %}不限{% else %}{{ '{:,}'.format(latest_run.byte_limit) }} 字节{% endif %}
   </div>
   <div class="counts" style="margin-top:12px">
     <span class="count-pill">处理 <strong>{{ latest_run.processed }}</strong>/{{ latest_run.total }}</span>
@@ -127,6 +195,7 @@
     <span class="count-pill">已存在 <strong>{{ latest_run.present }}</strong></span>
     <span class="count-pill warn">快照后操作跳过 <strong>{{ latest_run.touched }}</strong></span>
     <span class="count-pill">已过期跳过 <strong>{{ latest_run.expired }}</strong></span>
+    <span class="count-pill warn">额度不足 <strong>{{ latest_run.quota }}</strong></span>
     <span class="count-pill {% if latest_run.errors %}danger{% endif %}">失败 <strong>{{ latest_run.errors }}</strong></span>
   </div>
 </section>

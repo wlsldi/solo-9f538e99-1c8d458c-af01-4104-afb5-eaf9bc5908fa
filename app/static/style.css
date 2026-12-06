@@ -219,3 +219,49 @@ details.actions[open] summary { margin-bottom: 6px; }
 
 .run-list td { vertical-align: middle; }
 .nowrap { white-space: nowrap; }
+
+/* Quota panel */
+.quota-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 14px 28px;
+}
+.quota-stat label { display: block; color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+.quota-value {
+  font-family: var(--mono);
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.quota-value .quota-raw { font-size: 12px; color: var(--muted); font-weight: 400; margin-left: 8px; }
+.quota-value .quota-unlimited { color: var(--ok); }
+.quota-meter > span { background: var(--ok); }
+.quota-meter.over > span { background: var(--danger); }
+
+.quota-form,
+.prewarm-form {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+}
+.quota-form input[name="byte_limit"],
+.prewarm-form input[name="byte_limit"] {
+  width: 220px;
+  background: #10141a;
+  border: 1px solid var(--line);
+  color: var(--text);
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-family: var(--mono);
+  font-size: 13px;
+}
+.quota-form input[name="byte_limit"]:focus,
+.prewarm-form input[name="byte_limit"]:focus { border-color: var(--accent); outline: none; }
+.limit-field { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
+.limit-field input[name="byte_limit"] { width: 170px; padding: 8px 10px; }
+
+tr.quota-row td { background: rgba(245, 181, 68, .05); }
+tr.quota-row:hover td { background: rgba(245, 181, 68, .09); }

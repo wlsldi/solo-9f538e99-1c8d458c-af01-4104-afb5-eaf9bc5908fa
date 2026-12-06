@@ -32,6 +32,7 @@ def create_app(
         SECRET_KEY=os.environ.get("SECRET_KEY", "prewarm-panel-local-secret"),
         MAX_WRITE_PATH_LENGTH=2048,
         MAX_WRITE_TTL_SECONDS=30 * 24 * 3600,
+        MAX_QUOTA_BYTES=int(os.environ.get("MAX_QUOTA_BYTES", str(10**12))),
         REDIS_SOCKET_TIMEOUT_SECONDS=5,
         PREWARM_LOCK_STALE_SECONDS=int(
             os.environ.get("PREWARM_LOCK_STALE_SECONDS", "15")
